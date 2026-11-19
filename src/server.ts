@@ -9,6 +9,7 @@ import {
 } from './services/edoreczenia.service';
 import { outboxRelay } from './relay/outbox-relay';
 import { authSessionService } from './services/auth-session.service';
+import { apiKeyService } from './services/api-key.service';
 import { pool } from './db/pool';
 import dotenv from 'dotenv';
 
@@ -41,18 +42,36 @@ function sendJson(res: http.ServerResponse, statusCode: number, data: any, extra
   res.writeHead(statusCode, {
     'Content-Type': 'application/json',
     'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, Authorization, x-session-token',
+    'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization, x-session-token, x-api-key',
     ...existingHeaders,
     ...extraHeaders
   });
   res.end(JSON.stringify(data));
 }
 
+function extractApiKey(req: http.IncomingMessage): string | null {
+  const customHeader = req.headers['x-api-key'];
+  if (typeof customHeader === 'string' && customHeader.trim()) {
+    return customHeader.trim();
+  }
+  const authHeader = req.headers['authorization'];
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    const token = authHeader.substring(7).trim();
+    if (token.startsWith('ba_')) {
+      return token;
+    }
+  }
+  return null;
+}
+
 function extractSessionToken(req: http.IncomingMessage): string | null {
   const authHeader = req.headers['authorization'];
   if (authHeader && authHeader.startsWith('Bearer ')) {
-    return authHeader.substring(7).trim();
+    const token = authHeader.substring(7).trim();
+    if (!token.startsWith('ba_')) {
+      return token;
+    }
   }
   const customHeader = req.headers['x-session-token'];
   if (typeof customHeader === 'string' && customHeader) {
@@ -74,8 +93,8 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'OPTIONS') {
     res.writeHead(204, {
       'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type, Authorization'
+      'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
+      'Access-Control-Allow-Headers': 'Content-Type, Authorization, x-session-token, x-api-key'
     });
     res.end();
     return;
@@ -99,6 +118,49 @@ const server = http.createServer(async (req, res) => {
       });
     }
     return;
+  }
+
+  // =========================================================================
+  // API Key Authentication Middleware (ChatGPT Actions & Integrations)
+  // =========================================================================
+  const rawApiKey = extractApiKey(req);
+  if (rawApiKey) {
+    let requiredScope: string | undefined = undefined;
+    if (url.pathname.startsWith('/api/invoices')) {
+      requiredScope = (url.pathname === '/api/invoices' && req.method === 'POST')
+        ? 'invoices:write'
+        : 'invoices:read';
+    } else if (url.pathname.startsWith('/api/outbox')) {
+      requiredScope = 'ksef:status';
+    } else if (url.pathname.startsWith('/api/edoreczenia')) {
+      requiredScope = 'edoreczenia:read';
+    }
+
+    if (requiredScope) {
+      // 1. Sprawdź poprawność klucza, stan odwołania i ważność
+      const validUser = await apiKeyService.validateApiKey(rawApiKey);
+      if (!validUser) {
+        sendJson(res, 401, {
+          success: false,
+          error: 'Nieprawidłowy, odwołany lub wygasły klucz API'
+        });
+        return;
+      }
+
+      // 2. Sprawdź wymagany zakres uprawnień (scope)
+      const userWithScope = await apiKeyService.validateApiKey(rawApiKey, requiredScope);
+      if (!userWithScope) {
+        sendJson(res, 403, {
+          success: false,
+          error: `Brak wymaganego uprawnienia dla klucza API (wymagany scope: '${requiredScope}')`,
+          keyScopes: validUser.scopes
+        });
+        return;
+      }
+
+      (req as any).user = userWithScope;
+      (req as any).authMethod = 'api-key';
+    }
   }
 
   // Outbox stats endpoint
@@ -443,6 +505,148 @@ const server = http.createServer(async (req, res) => {
         success: true,
         count: users.length,
         users
+      });
+    } catch (err: any) {
+      sendJson(res, 500, { success: false, error: err.message });
+    }
+    return;
+  }
+
+  // =========================================================================
+  // API Keys Management Endpoints (Zadanie W-05 ChatGPT Actions)
+  // =========================================================================
+
+  // POST /api/auth/api-keys — tworzenie nowego klucza API (wymaga aktywnej sesji)
+  if (req.method === 'POST' && url.pathname === '/api/auth/api-keys') {
+    try {
+      const token = extractSessionToken(req);
+      if (!token) {
+        sendJson(res, 401, { success: false, error: 'Wymagane uwierzytelnienie sesją użytkownika' });
+        return;
+      }
+
+      const session = await authSessionService.validateSession(token);
+      if (!session || !session.user) {
+        sendJson(res, 401, { success: false, error: 'Nieprawidłowa lub wygasła sesja' });
+        return;
+      }
+
+      const body = await parseJsonBody(req);
+      if (!body.name || typeof body.name !== 'string' || !body.name.trim()) {
+        sendJson(res, 400, { success: false, error: 'Nazwa klucza API jest wymagana' });
+        return;
+      }
+
+      const createdKey = await apiKeyService.generateApiKey(
+        session.user.id,
+        body.name.trim(),
+        body.scopes || ['invoices:read'],
+        body.expiresInDays
+      );
+
+      sendJson(res, 201, {
+        success: true,
+        apiKey: createdKey
+      });
+    } catch (err: any) {
+      sendJson(res, 500, { success: false, error: err.message });
+    }
+    return;
+  }
+
+  // GET /api/auth/api-keys — lista kluczy API bieżącego użytkownika (wymaga aktywnej sesji)
+  if (req.method === 'GET' && url.pathname === '/api/auth/api-keys') {
+    try {
+      const token = extractSessionToken(req);
+      if (!token) {
+        sendJson(res, 401, { success: false, error: 'Wymagane uwierzytelnienie sesją użytkownika' });
+        return;
+      }
+
+      const session = await authSessionService.validateSession(token);
+      if (!session || !session.user) {
+        sendJson(res, 401, { success: false, error: 'Nieprawidłowa lub wygasła sesja' });
+        return;
+      }
+
+      const keys = await apiKeyService.listApiKeys(session.user.id);
+      sendJson(res, 200, {
+        success: true,
+        count: keys.length,
+        apiKeys: keys
+      });
+    } catch (err: any) {
+      sendJson(res, 500, { success: false, error: err.message });
+    }
+    return;
+  }
+
+  // DELETE /api/auth/api-keys/:id — odwołanie klucza API (wymaga aktywnej sesji)
+  const deleteApiKeyMatch = url.pathname.match(/^\/api\/auth\/api-keys\/([^/]+)$/);
+  if (req.method === 'DELETE' && deleteApiKeyMatch) {
+    try {
+      const token = extractSessionToken(req);
+      if (!token) {
+        sendJson(res, 401, { success: false, error: 'Wymagane uwierzytelnienie sesją użytkownika' });
+        return;
+      }
+
+      const session = await authSessionService.validateSession(token);
+      if (!session || !session.user) {
+        sendJson(res, 401, { success: false, error: 'Nieprawidłowa lub wygasła sesja' });
+        return;
+      }
+
+      const apiKeyId = decodeURIComponent(deleteApiKeyMatch[1]);
+      const revoked = await apiKeyService.revokeApiKey(session.user.id, apiKeyId);
+      if (!revoked) {
+        sendJson(res, 404, { success: false, error: 'Klucz API nie został znaleziony lub został już unieważniony' });
+        return;
+      }
+
+      sendJson(res, 200, {
+        success: true,
+        revoked: true,
+        id: apiKeyId
+      });
+    } catch (err: any) {
+      sendJson(res, 500, { success: false, error: err.message });
+    }
+    return;
+  }
+
+  // POST /api/auth/api-keys/revoke — unieważnienie klucza API przez POST (wymaga aktywnej sesji)
+  if (req.method === 'POST' && url.pathname === '/api/auth/api-keys/revoke') {
+    try {
+      const token = extractSessionToken(req);
+      if (!token) {
+        sendJson(res, 401, { success: false, error: 'Wymagane uwierzytelnienie sesją użytkownika' });
+        return;
+      }
+
+      const session = await authSessionService.validateSession(token);
+      if (!session || !session.user) {
+        sendJson(res, 401, { success: false, error: 'Nieprawidłowa lub wygasła sesja' });
+        return;
+      }
+
+      const body = await parseJsonBody(req);
+      const apiKeyId = body.id || body.apiKeyId;
+      if (!apiKeyId) {
+        sendJson(res, 400, { success: false, error: 'Wymagane jest podanie parametru id lub apiKeyId' });
+        return;
+      }
+
+      const revoked = await apiKeyService.revokeApiKey(session.user.id, apiKeyId);
+      if (!revoked) {
+        sendJson(res, 404, { success: false, error: 'Klucz API nie został znaleziony lub został już unieważniony' });
+        return;
+      }
+
+      sendJson(res, 200, {
+        success: true,
+        revoked: true,
+        id: apiKeyId
       });
     } catch (err: any) {
       sendJson(res, 500, { success: false, error: err.message });
