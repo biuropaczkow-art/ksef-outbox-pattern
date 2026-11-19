@@ -9,6 +9,8 @@
     "dev": "ts-node src/index.ts",
     "migrate": "ts-node src/db/migrate.ts",
     "relay": "ts-node src/relay/outbox-relay.ts",
+    "api": "ts-node src/server.ts",
+    "test:e2e": "ts-node tests/verify-api-e2e.ts",
     "test": "jest"
   },
   "dependencies": {

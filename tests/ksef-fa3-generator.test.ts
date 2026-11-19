@@ -204,8 +204,10 @@ describe('KSeF FA(3) XML Generator & Validator', () => {
       ]
     };
 
+    const dateSpy = jest.spyOn(Date.prototype, 'toISOString').mockReturnValue('2026-11-19T00:00:00.000Z');
     const res1 = KsefFA3GeneratorService.generateXml(invoiceData);
     const res2 = KsefFA3GeneratorService.generateXml(invoiceData);
+    dateSpy.mockRestore();
 
     expect(res1.isValid).toBe(true);
     expect(res2.isValid).toBe(true);
