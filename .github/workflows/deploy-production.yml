@@ -1,0 +1,76 @@
+name: Production CI/CD Deploy (Hostinger KVM)
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-ksef-production
+  cancel-in-progress: false
+
+jobs:
+  quality-gate:
+    name: Regression Tests & Build Verification
+    runs-on: ubuntu-latest
+
+    services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'npm'
+
+      - name: Install dependencies (clean install)
+        run: npm ci
+
+      - name: Type check (TypeScript compiler)
+        run: npx tsc --noEmit
+
+      - name: Run Jest test suite (50/50 tests)
+        run: npm test -- --runInBand
+
+      - name: Run standalone validation script (12/12 assertions)
+        run: npx ts-node verify-validator.ts
+
+  deploy:
+    name: Deploy to Hostinger KVM
+    needs: [ quality-gate ]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Setup SSH agent and deploy key
+        uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-private-key: ${{ secrets.HOSTINGER_SSH_KEY }}
+
+      - name: Execute zero-downtime deployment on Hostinger KVM
+        env:
+          HOST: ${{ secrets.HOSTINGER_HOST || '2.24.145.129' }}
+          USER: ${{ secrets.HOSTINGER_USER || 'root' }}
+          PORT: ${{ secrets.HOSTINGER_PORT || '22' }}
+        run: |
+          echo "Connecting to Hostinger KVM ($USER@$HOST:$PORT)..."
+          ssh -o StrictHostKeyChecking=accept-new -p "$PORT" "$USER@$HOST" "/opt/biuroadmin/deploy.sh ksef"
+
+      - name: Verify public production health status
+        run: |
+          echo "Verifying public KSeF Outbox Relay API..."
+          STATS=$(curl -fsS https://portal.biuroadmin.online/api/ksef/api/outbox/stats)
+          echo "Output: $STATS"
+          echo "$STATS" | grep -q '"isRunning":true'
+          echo "KSeF Outbox Relay production health verified successfully!"
