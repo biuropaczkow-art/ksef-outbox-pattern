@@ -29,6 +29,7 @@ export class OutboxRelay {
   
   private intervalId: NodeJS.Timeout | null = null;
   private isShuttingDown = false;
+  private isPolling = false;
 
   async start(): Promise<void> {
     console.log('🚀 Starting Outbox Relay Worker...');
@@ -75,12 +76,12 @@ export class OutboxRelay {
   }
 
   async pollOnce(): Promise<{ processed: number; failed: number }> {
-    if (this.stats.isRunning) {
+    if (this.isPolling) {
       // Prevent concurrent polls
       return { processed: 0, failed: 0 };
     }
 
-    this.stats.isRunning = true;
+    this.isPolling = true;
     let processed = 0;
     let failed = 0;
 
@@ -90,7 +91,6 @@ export class OutboxRelay {
       
       if (events.length === 0) {
         this.stats.lastRun = new Date();
-        this.stats.isRunning = false;
         return { processed: 0, failed: 0 };
       }
 
@@ -120,7 +120,7 @@ export class OutboxRelay {
       console.error('Poll failed:', error);
       failed = 1;
     } finally {
-      this.stats.isRunning = false;
+      this.isPolling = false;
     }
 
     return { processed, failed };
