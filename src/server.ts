@@ -8,6 +8,7 @@ import {
   InvalidUpdStateError 
 } from './services/edoreczenia.service';
 import { outboxRelay } from './relay/outbox-relay';
+import { authSessionService } from './services/auth-session.service';
 import { pool } from './db/pool';
 import dotenv from 'dotenv';
 
@@ -35,14 +36,38 @@ function parseJsonBody(req: http.IncomingMessage): Promise<any> {
   });
 }
 
-function sendJson(res: http.ServerResponse, statusCode: number, data: any) {
+function sendJson(res: http.ServerResponse, statusCode: number, data: any, extraHeaders: Record<string, string | string[]> = {}) {
+  const existingHeaders = res.getHeaders ? res.getHeaders() : {};
   res.writeHead(statusCode, {
     'Content-Type': 'application/json',
     'Access-Control-Allow-Origin': '*',
     'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, Authorization'
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization, x-session-token',
+    ...existingHeaders,
+    ...extraHeaders
   });
   res.end(JSON.stringify(data));
+}
+
+function extractSessionToken(req: http.IncomingMessage): string | null {
+  const authHeader = req.headers['authorization'];
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    return authHeader.substring(7).trim();
+  }
+  const customHeader = req.headers['x-session-token'];
+  if (typeof customHeader === 'string' && customHeader) {
+    return customHeader.trim();
+  }
+  const cookieHeader = req.headers['cookie'];
+  if (cookieHeader) {
+    const cookies = cookieHeader.split(';').map(c => c.trim());
+    for (const c of cookies) {
+      if (c.startsWith('biuroadmin_session=')) {
+        return c.substring('biuroadmin_session='.length).trim();
+      }
+    }
+  }
+  return null;
 }
 
 const server = http.createServer(async (req, res) => {
@@ -297,6 +322,128 @@ const server = http.createServer(async (req, res) => {
         return;
       }
       sendJson(res, 200, { success: true, message });
+    } catch (err: any) {
+      sendJson(res, 500, { success: false, error: err.message });
+    }
+    return;
+  }
+
+  // =========================================================================
+  // Auth & Session (RBAC) Endpoints (Zadanie W-04)
+  // =========================================================================
+
+  // POST /api/auth/login — logowanie / rejestracja (Google OAuth / ChatGPT Actions)
+  if (req.method === 'POST' && url.pathname === '/api/auth/login') {
+    try {
+      const body = await parseJsonBody(req);
+      if (!body.email) {
+        sendJson(res, 400, { success: false, error: 'Email jest wymagany' });
+        return;
+      }
+
+      const user = await authSessionService.upsertUser({
+        email: body.email,
+        name: body.name,
+        role: body.role,
+        provider: body.provider || 'google',
+        providerId: body.providerId,
+        nip: body.nip,
+        companyName: body.companyName
+      });
+
+      const userAgent = (req.headers['user-agent'] as string) || undefined;
+      const ipAddress = ((req.headers['x-forwarded-for'] as string) || req.socket.remoteAddress || '').split(',')[0].trim();
+
+      const session = await authSessionService.createSession(user.id, {
+        userAgent,
+        ipAddress,
+        ttlDays: 7
+      });
+
+      sendJson(res, 200, {
+        success: true,
+        user,
+        session: {
+          token: session.sessionToken,
+          expiresAt: session.expiresAt
+        }
+      }, {
+        'Set-Cookie': `biuroadmin_session=${session.sessionToken}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${7 * 86400}`
+      });
+    } catch (err: any) {
+      sendJson(res, 500, { success: false, error: err.message });
+    }
+    return;
+  }
+
+  // GET /api/auth/me — weryfikacja aktualnej sesji
+  if (req.method === 'GET' && url.pathname === '/api/auth/me') {
+    try {
+      const token = extractSessionToken(req);
+      if (!token) {
+        sendJson(res, 200, { success: true, authenticated: false, user: null });
+        return;
+      }
+
+      const session = await authSessionService.validateSession(token);
+      if (!session || !session.user) {
+        sendJson(res, 200, { success: true, authenticated: false, user: null });
+        return;
+      }
+
+      sendJson(res, 200, {
+        success: true,
+        authenticated: true,
+        user: session.user,
+        sessionToken: session.sessionToken
+      });
+    } catch (err: any) {
+      sendJson(res, 500, { success: false, error: err.message });
+    }
+    return;
+  }
+
+  // POST /api/auth/logout — wylogowanie i unieważnienie sesji
+  if (req.method === 'POST' && url.pathname === '/api/auth/logout') {
+    try {
+      const token = extractSessionToken(req);
+      if (token) {
+        await authSessionService.terminateSession(token);
+      }
+
+      sendJson(res, 200, {
+        success: true,
+        loggedOut: true
+      }, {
+        'Set-Cookie': 'biuroadmin_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0'
+      });
+    } catch (err: any) {
+      sendJson(res, 500, { success: false, error: err.message });
+    }
+    return;
+  }
+
+  // GET /api/auth/users — lista użytkowników (tylko ADMIN)
+  if (req.method === 'GET' && url.pathname === '/api/auth/users') {
+    try {
+      const token = extractSessionToken(req);
+      if (!token) {
+        sendJson(res, 401, { success: false, error: 'Wymagane uwierzytelnienie' });
+        return;
+      }
+
+      const session = await authSessionService.validateSession(token);
+      if (!session || !session.user || session.user.role !== 'ADMIN') {
+        sendJson(res, 403, { success: false, error: 'Odmowa dostępu (wymagana rola ADMIN)' });
+        return;
+      }
+
+      const users = await authSessionService.listUsers();
+      sendJson(res, 200, {
+        success: true,
+        count: users.length,
+        users
+      });
     } catch (err: any) {
       sendJson(res, 500, { success: false, error: err.message });
     }
