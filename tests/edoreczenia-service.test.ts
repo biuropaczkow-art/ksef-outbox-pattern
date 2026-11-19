@@ -660,5 +660,82 @@ describe('e-Doręczenia (ADE) Microservice Engine & REST API Tests', () => {
       });
       expect(resNotFound.status).toBe(404);
     });
+
+    test('W-08 Endpoints: POST /receive, GET /messages, POST /confirm-upd, GET /messages/:id', async () => {
+      // 1. POST /api/edoreczenia/messages/receive — rejestracja awizo z Urzędu Skarbowego
+      const receiveRes = await fetch(`${BASE_URL}/api/edoreczenia/messages/receive`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Connection': 'close' },
+        body: JSON.stringify({
+          messageId: 'ADE-US-W08-TEST-001',
+          sender: 'Urząd Skarbowy w Nysie (AE:PL-12345-67890-ABCDE)',
+          recipient: 'Biuro Rachunkowe Jarosław Konik (AE:PL-98765-43210-ZYXWV)',
+          subject: 'Zawiadomienie o wszczęciu czynności sprawdzających VAT-7',
+          caseReference: 'US-Nysa.410.55.2026',
+          receivedAt: '2026-11-19T04:00:00.000Z',
+          proceduralDaysLimit: 14,
+          content: 'Treść urzędowa zawiadomienia ADE'
+        })
+      });
+
+      expect(receiveRes.status).toBe(201);
+      const receiveData = await receiveRes.json() as any;
+      expect(receiveData.success).toBe(true);
+      expect(receiveData.message.messageId).toBe('ADE-US-W08-TEST-001');
+      expect(receiveData.message.status).toBe('RECEIVED');
+      expect(receiveData.message.updReceived).toBe(false);
+      expect(receiveData.message.fictionDeadlineAt).toBe('2026-12-03T04:00:00.000Z');
+
+      // 2. GET /api/edoreczenia/messages — odpytanie listy pism z terminami
+      const listRes = await fetch(`${BASE_URL}/api/edoreczenia/messages`, {
+        headers: { 'Connection': 'close' }
+      });
+      expect(listRes.status).toBe(200);
+      const listData = await listRes.json() as any;
+      expect(listData.success).toBe(true);
+      const found = listData.messages.find((m: any) => m.messageId === 'ADE-US-W08-TEST-001');
+      expect(found).toBeDefined();
+      expect(found.fictionDeadlineAt).toBe('2026-12-03T04:00:00.000Z');
+
+      // 3. POST /api/edoreczenia/messages/:id/confirm-upd — potwierdzenie odbioru (UPD)
+      const confirmRes = await fetch(`${BASE_URL}/api/edoreczenia/messages/ADE-US-W08-TEST-001/confirm-upd`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Connection': 'close' },
+        body: JSON.stringify({
+          signedBy: 'Jarosław Konik (Doradca Podatkowy)',
+          signedAt: '2026-11-19T05:00:00.000Z',
+          notes: 'UPD podpisane po celowej decyzji doradcy'
+        })
+      });
+      expect(confirmRes.status).toBe(200);
+      const confirmData = await confirmRes.json() as any;
+      expect(confirmData.success).toBe(true);
+      expect(confirmData.message.status).toBe('CONFIRMED');
+      expect(confirmData.message.updReceived).toBe(true);
+      expect(confirmData.message.upd_received).toBe(true);
+      expect(confirmData.message.signedBy).toBe('Jarosław Konik (Doradca Podatkowy)');
+      expect(confirmData.message.effectiveDeliveryAt).toBe('2026-11-19T05:00:00.000Z');
+      expect(confirmData.message.proceduralDeadlineAt).toBe('2026-12-03T05:00:00.000Z');
+
+      // 4. GET /api/edoreczenia/messages/:id — pobranie potwierdzonego pisma
+      const getRes = await fetch(`${BASE_URL}/api/edoreczenia/messages/ADE-US-W08-TEST-001`, {
+        headers: { 'Connection': 'close' }
+      });
+      expect(getRes.status).toBe(200);
+      const getData = await getRes.json() as any;
+      expect(getData.success).toBe(true);
+      expect(getData.message.status).toBe('CONFIRMED');
+      expect(getData.message.updReceived).toBe(true);
+
+      // 5. Próba ponownego potwierdzenia UPD musi zwrócić HTTP 409
+      const doubleConfirmRes = await fetch(`${BASE_URL}/api/edoreczenia/messages/ADE-US-W08-TEST-001/confirm-upd`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Connection': 'close' },
+        body: JSON.stringify({
+          signedBy: 'Inny Pracownik'
+        })
+      });
+      expect(doubleConfirmRes.status).toBe(409);
+    });
   });
 });

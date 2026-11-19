@@ -183,6 +183,35 @@ CREATE INDEX IF NOT EXISTS idx_api_keys_key_hash ON api_keys(key_hash);
 CREATE INDEX IF NOT EXISTS idx_api_keys_revoked_expires ON api_keys(revoked_at, expires_at);
 
 -- ============================================================================
+-- e-DORĘCZENIA (ADE) TABLE
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS edoreczenia_messages (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    message_id VARCHAR(100) UNIQUE NOT NULL,
+    sender VARCHAR(255) NOT NULL,
+    recipient VARCHAR(255) NOT NULL,
+    subject TEXT,
+    status VARCHAR(30) DEFAULT 'RECEIVED',
+    upd_received BOOLEAN DEFAULT FALSE,
+    received_at TIMESTAMPTZ DEFAULT NOW(),
+    metadata JSONB DEFAULT '{}',
+    content TEXT,
+    attachments JSONB DEFAULT '[]',
+    updated_at TIMESTAMPTZ DEFAULT NOW(),
+    fiction_deadline_at TIMESTAMPTZ,
+    case_reference VARCHAR(255),
+    procedural_deadline_at TIMESTAMPTZ,
+    effective_delivery_at TIMESTAMPTZ,
+    procedural_days_limit INTEGER DEFAULT 14,
+    signed_by VARCHAR(255)
+);
+
+CREATE INDEX IF NOT EXISTS idx_edoreczenia_message_id ON edoreczenia_messages(message_id);
+CREATE INDEX IF NOT EXISTS idx_edoreczenia_status ON edoreczenia_messages(status);
+CREATE INDEX IF NOT EXISTS idx_edoreczenia_recipient ON edoreczenia_messages(recipient);
+
+
+-- ============================================================================
 -- FUNCTION: Update updated_at timestamp
 -- ============================================================================
 CREATE OR REPLACE FUNCTION update_updated_at_column()

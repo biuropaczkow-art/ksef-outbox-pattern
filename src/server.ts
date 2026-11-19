@@ -263,13 +263,14 @@ const server = http.createServer(async (req, res) => {
     try {
       const atParam = url.searchParams.get('at');
       const evalDate = atParam ? new Date(atParam) : new Date();
-      const deadlines = edoreczeniaService.getDeadlines(evalDate);
+      const deadlines = await edoreczeniaService.getDeadlinesAsync(evalDate);
+      const stats = await edoreczeniaService.getStatsAsync();
       sendJson(res, 200, {
         success: true,
         timestamp: evalDate.toISOString(),
         count: deadlines.length,
         deadlines,
-        stats: edoreczeniaService.getStats()
+        stats
       });
     } catch (err: any) {
       sendJson(res, 500, { success: false, error: err.message });
@@ -277,29 +278,27 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  // GET /api/edoreczenia — lista zarejestrowanych pism ADE z wyliczonymi terminami
-  if (req.method === 'GET' && url.pathname === '/api/edoreczenia') {
+  // GET /api/edoreczenia oraz GET /api/edoreczenia/messages — lista zarejestrowanych pism ADE z wyliczonymi terminami
+  if (req.method === 'GET' && (url.pathname === '/api/edoreczenia' || url.pathname === '/api/edoreczenia/messages')) {
     try {
-      // Automatyczna ewaluacja terminów fikcji na bieżący moment
-      edoreczeniaService.evaluateFictionDeadlines(new Date());
-
       const status = url.searchParams.get('status') as any;
       const recipient = url.searchParams.get('recipient') || undefined;
       const sender = url.searchParams.get('sender') || undefined;
-      const caseReference = url.searchParams.get('caseReference') || undefined;
+      const caseReference = url.searchParams.get('caseReference') || url.searchParams.get('case_reference') || undefined;
 
-      const messages = edoreczeniaService.getAllMessages({
+      const messages = await edoreczeniaService.getAllMessagesAsync({
         status,
         recipient,
         sender,
         caseReference
       });
+      const stats = await edoreczeniaService.getStatsAsync();
 
       sendJson(res, 200, {
         success: true,
         count: messages.length,
         messages,
-        stats: edoreczeniaService.getStats()
+        stats
       });
     } catch (err: any) {
       sendJson(res, 500, { success: false, error: err.message });
@@ -307,11 +306,13 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  // POST /api/edoreczenia/incoming — rejestracja nowego awizo
-  if (req.method === 'POST' && url.pathname === '/api/edoreczenia/incoming') {
+  // POST /api/edoreczenia/incoming oraz POST /api/edoreczenia/messages/receive — rejestracja nowego awizo
+  if (req.method === 'POST' && (url.pathname === '/api/edoreczenia/incoming' || url.pathname === '/api/edoreczenia/messages/receive')) {
     try {
       const body = await parseJsonBody(req);
-      const message = edoreczeniaService.registerAwizo(body);
+      const isLegacyEndpoint = url.pathname === '/api/edoreczenia/incoming';
+      const defaultStatus = isLegacyEndpoint ? 'AWIZO_OCZEKUJE' : 'RECEIVED';
+      const message = await edoreczeniaService.registerAwizoAsync(body, { defaultStatus });
       sendJson(res, 201, {
         success: true,
         message
@@ -335,26 +336,34 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  // POST /api/edoreczenia/:id/upd — manualne odebranie i wygenerowanie UPD
-  const updMatch = url.pathname.match(/^\/api\/edoreczenia\/([^/]+)\/upd$/);
-  if (req.method === 'POST' && updMatch) {
-    try {
-      const idOrMessageId = decodeURIComponent(updMatch[1]);
-      const body = await parseJsonBody(req);
+  // POST /api/edoreczenia/messages/:id/confirm-upd oraz POST /api/edoreczenia/:id/upd — manualne odebranie i wygenerowanie UPD
+  const confirmUpdMatch = url.pathname.match(/^\/api\/edoreczenia\/messages\/([^/]+)\/confirm-upd$/);
+  const legacyUpdMatch = url.pathname.match(/^\/api\/edoreczenia\/([^/]+)\/upd$/);
+  const matchedUpd = confirmUpdMatch || legacyUpdMatch;
 
-      if (!body.signedBy || !body.signedBy.trim()) {
+  if (req.method === 'POST' && matchedUpd) {
+    try {
+      const idOrMessageId = decodeURIComponent(matchedUpd[1]);
+      const body = await parseJsonBody(req);
+      const signer = body.signedBy || body.confirmedBy;
+
+      if (!signer || !signer.trim()) {
         sendJson(res, 400, {
           success: false,
-          error: 'Wymagane jest wskazanie osoby manualnie podpisującej UPD (signedBy).'
+          error: 'Wymagane jest wskazanie osoby manualnie podpisującej UPD (signedBy / confirmedBy).'
         });
         return;
       }
 
-      const message = edoreczeniaService.signManualUpd(
+      // confirm-upd ustala status CONFIRMED zgodnie z żelazną zasadą Safety-First W-08
+      const targetStatus = confirmUpdMatch ? 'CONFIRMED' : 'ODEBRANE_UPD';
+
+      const message = await edoreczeniaService.signManualUpdAsync(
         idOrMessageId,
-        body.signedBy,
-        body.signedAt,
-        body.metadata
+        signer,
+        body.signedAt || body.confirmedAt,
+        body.metadata || body.signatureMetadata,
+        targetStatus
       );
 
       sendJson(res, 200, {
@@ -373,12 +382,22 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  // GET /api/edoreczenia/:id — szczegóły konkretnego pisma ADE
+  // GET /api/edoreczenia/messages/:id oraz GET /api/edoreczenia/:id — szczegóły konkretnego pisma ADE
+  const getMsgMatch = url.pathname.match(/^\/api\/edoreczenia\/messages\/([^/]+)$/);
   const getSingleMatch = url.pathname.match(/^\/api\/edoreczenia\/([^/]+)$/);
-  if (req.method === 'GET' && getSingleMatch && getSingleMatch[1] !== 'incoming' && getSingleMatch[1] !== 'deadlines') {
+  const singleMatchTarget = getMsgMatch || (
+    getSingleMatch && 
+    getSingleMatch[1] !== 'incoming' && 
+    getSingleMatch[1] !== 'deadlines' && 
+    getSingleMatch[1] !== 'messages' 
+      ? getSingleMatch 
+      : null
+  );
+
+  if (req.method === 'GET' && singleMatchTarget) {
     try {
-      const idOrMessageId = decodeURIComponent(getSingleMatch[1]);
-      const message = edoreczeniaService.getMessageById(idOrMessageId);
+      const idOrMessageId = decodeURIComponent(singleMatchTarget[1]);
+      const message = await edoreczeniaService.getMessageByIdAsync(idOrMessageId);
       if (!message) {
         sendJson(res, 404, { success: false, error: `Nie znaleziono pisma: ${idOrMessageId}` });
         return;
