@@ -20,4 +20,4 @@ RUN npm ci --only=production
 COPY --from=builder /app/dist ./dist
 COPY --from=builder /app/src/db ./src/db
 
-CMD ["node", "dist/relay/outbox-relay.js"]
+CMD ["node", "dist/relay-worker.js"]
