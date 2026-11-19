@@ -1,6 +1,12 @@
 import http from 'http';
 import { invoiceService } from './services/invoice.service';
 import { bookedFileValidator } from './services/booked-file-validator.service';
+import { 
+  edoreczeniaService, 
+  DuplicateAwizoError, 
+  AwizoNotFoundError, 
+  InvalidUpdStateError 
+} from './services/edoreczenia.service';
 import { outboxRelay } from './relay/outbox-relay';
 import { pool } from './db/pool';
 import dotenv from 'dotenv';
@@ -156,6 +162,142 @@ const server = http.createServer(async (req, res) => {
       });
     } catch (err: any) {
       console.error('Invoice creation error:', err);
+      sendJson(res, 500, { success: false, error: err.message });
+    }
+    return;
+  }
+
+  // =========================================================================
+  // e-Doręczenia (ADE) Endpoints
+  // =========================================================================
+
+  // GET /api/edoreczenia/deadlines — alerty o zbliżających się terminach
+  if (req.method === 'GET' && url.pathname === '/api/edoreczenia/deadlines') {
+    try {
+      const atParam = url.searchParams.get('at');
+      const evalDate = atParam ? new Date(atParam) : new Date();
+      const deadlines = edoreczeniaService.getDeadlines(evalDate);
+      sendJson(res, 200, {
+        success: true,
+        timestamp: evalDate.toISOString(),
+        count: deadlines.length,
+        deadlines,
+        stats: edoreczeniaService.getStats()
+      });
+    } catch (err: any) {
+      sendJson(res, 500, { success: false, error: err.message });
+    }
+    return;
+  }
+
+  // GET /api/edoreczenia — lista zarejestrowanych pism ADE z wyliczonymi terminami
+  if (req.method === 'GET' && url.pathname === '/api/edoreczenia') {
+    try {
+      // Automatyczna ewaluacja terminów fikcji na bieżący moment
+      edoreczeniaService.evaluateFictionDeadlines(new Date());
+
+      const status = url.searchParams.get('status') as any;
+      const recipient = url.searchParams.get('recipient') || undefined;
+      const sender = url.searchParams.get('sender') || undefined;
+      const caseReference = url.searchParams.get('caseReference') || undefined;
+
+      const messages = edoreczeniaService.getAllMessages({
+        status,
+        recipient,
+        sender,
+        caseReference
+      });
+
+      sendJson(res, 200, {
+        success: true,
+        count: messages.length,
+        messages,
+        stats: edoreczeniaService.getStats()
+      });
+    } catch (err: any) {
+      sendJson(res, 500, { success: false, error: err.message });
+    }
+    return;
+  }
+
+  // POST /api/edoreczenia/incoming — rejestracja nowego awizo
+  if (req.method === 'POST' && url.pathname === '/api/edoreczenia/incoming') {
+    try {
+      const body = await parseJsonBody(req);
+      const message = edoreczeniaService.registerAwizo(body);
+      sendJson(res, 201, {
+        success: true,
+        message
+      });
+    } catch (err: any) {
+      if (err instanceof DuplicateAwizoError) {
+        sendJson(res, 409, {
+          success: false,
+          error: err.message,
+          code: 'DUPLICATE_MESSAGE_ID'
+        });
+      } else if (err.message && err.message.includes('jest wymagane')) {
+        sendJson(res, 400, {
+          success: false,
+          error: err.message
+        });
+      } else {
+        sendJson(res, 500, { success: false, error: err.message });
+      }
+    }
+    return;
+  }
+
+  // POST /api/edoreczenia/:id/upd — manualne odebranie i wygenerowanie UPD
+  const updMatch = url.pathname.match(/^\/api\/edoreczenia\/([^/]+)\/upd$/);
+  if (req.method === 'POST' && updMatch) {
+    try {
+      const idOrMessageId = decodeURIComponent(updMatch[1]);
+      const body = await parseJsonBody(req);
+
+      if (!body.signedBy || !body.signedBy.trim()) {
+        sendJson(res, 400, {
+          success: false,
+          error: 'Wymagane jest wskazanie osoby manualnie podpisującej UPD (signedBy).'
+        });
+        return;
+      }
+
+      const message = edoreczeniaService.signManualUpd(
+        idOrMessageId,
+        body.signedBy,
+        body.signedAt,
+        body.metadata
+      );
+
+      sendJson(res, 200, {
+        success: true,
+        message
+      });
+    } catch (err: any) {
+      if (err instanceof AwizoNotFoundError) {
+        sendJson(res, 404, { success: false, error: err.message });
+      } else if (err instanceof InvalidUpdStateError) {
+        sendJson(res, 409, { success: false, error: err.message });
+      } else {
+        sendJson(res, 500, { success: false, error: err.message });
+      }
+    }
+    return;
+  }
+
+  // GET /api/edoreczenia/:id — szczegóły konkretnego pisma ADE
+  const getSingleMatch = url.pathname.match(/^\/api\/edoreczenia\/([^/]+)$/);
+  if (req.method === 'GET' && getSingleMatch && getSingleMatch[1] !== 'incoming' && getSingleMatch[1] !== 'deadlines') {
+    try {
+      const idOrMessageId = decodeURIComponent(getSingleMatch[1]);
+      const message = edoreczeniaService.getMessageById(idOrMessageId);
+      if (!message) {
+        sendJson(res, 404, { success: false, error: `Nie znaleziono pisma: ${idOrMessageId}` });
+        return;
+      }
+      sendJson(res, 200, { success: true, message });
+    } catch (err: any) {
       sendJson(res, 500, { success: false, error: err.message });
     }
     return;
