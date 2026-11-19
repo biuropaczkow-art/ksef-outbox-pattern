@@ -75,8 +75,21 @@ function mapInvoiceRow(row: InvoiceRow, items: InvoiceItemRow[]): Invoice {
 
 export class InvoiceService {
   async createInvoice(input: CreateInvoiceInput): Promise<Invoice> {
-    const itemsWithAmounts = input.items.map(calculateItemAmounts);
-    const { totalNet, totalVat, totalGross } = calculateTotals(itemsWithAmounts);
+    const rawItems = (input.items && Array.isArray(input.items) && input.items.length > 0)
+      ? input.items
+      : [{
+          lineNumber: 1,
+          name: (input as any).fileName || `Pozycja e-Faktury ${input.invoiceNumber}`,
+          quantity: 1,
+          unit: 'usł',
+          unitPriceNet: Number((input as any).totalNet || ((input as any).totalGross ? ((input as any).totalGross / 1.23).toFixed(2) : 0)),
+          vatRate: 23,
+        }];
+    const itemsWithAmounts = rawItems.map(calculateItemAmounts);
+    const totals = calculateTotals(itemsWithAmounts);
+    const totalNet = (input as any).totalNet !== undefined ? Number((input as any).totalNet) : totals.totalNet;
+    const totalVat = (input as any).totalVat !== undefined ? Number((input as any).totalVat) : totals.totalVat;
+    const totalGross = (input as any).totalGross !== undefined ? Number((input as any).totalGross) : totals.totalGross;
     const invoiceId = uuidv4();
 
     const invoice = await transaction(async (client) => {
