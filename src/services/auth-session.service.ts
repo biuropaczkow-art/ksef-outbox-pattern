@@ -25,7 +25,7 @@ export class AuthSessionService {
     const email = input.email.trim().toLowerCase();
     const provider = input.provider || 'google';
     const isDefaultAdmin = this.adminEmails.has(email);
-    const assignedRole: UserRole = isDefaultAdmin ? 'ADMIN' : (input.role || 'CLIENT');
+    const assignedRole: UserRole = isDefaultAdmin ? 'ADMIN' : 'CLIENT';
 
     const sql = `
       INSERT INTO users (
@@ -37,7 +37,7 @@ export class AuthSessionService {
         provider_id = COALESCE(EXCLUDED.provider_id, users.provider_id),
         nip = COALESCE(EXCLUDED.nip, users.nip),
         company_name = COALESCE(EXCLUDED.company_name, users.company_name),
-        role = CASE WHEN users.role = 'ADMIN' THEN 'ADMIN' ELSE $3 END,
+        role = CASE WHEN users.role IN ('ADMIN', 'ACCOUNTANT') THEN users.role ELSE $3 END,
         last_login_at = NOW(),
         updated_at = NOW()
       RETURNING *;
@@ -212,13 +212,22 @@ export class AuthSessionService {
       throw new Error(`Użytkownik o ID ${userId} nie istnieje`);
     }
 
-    // Unieważnij tokeny sesyjne w Redis, aby natychmiast odświeżyć uprawnienia
+    // Unieważnij tokeny sesyjne i cache kluczy API w Redis, aby natychmiast odświeżyć uprawnienia
     const sessions = await query(`SELECT session_token FROM user_sessions WHERE user_id = $1`, [userId]);
-    for (const row of sessions.rows) {
+    for (const row of sessions?.rows || []) {
       try {
         await redis.del(`session:${row.session_token}`);
       } catch {}
     }
+
+    try {
+      const apiKeys = await query(`SELECT key_hash FROM api_keys WHERE user_id = $1 AND revoked_at IS NULL`, [userId]);
+      for (const row of apiKeys?.rows || []) {
+        if (row.key_hash) {
+          await redis.del(`apikey:${row.key_hash}`);
+        }
+      }
+    } catch {}
 
     return this.mapUserRow(res.rows[0]);
   }

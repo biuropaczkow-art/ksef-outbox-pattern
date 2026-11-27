@@ -1,6 +1,7 @@
 import { startServer, stopServer } from '../src/server';
 import { bookedFileValidator } from '../src/services/booked-file-validator.service';
 import { idempotencyService } from '../src/services/idempotency.service';
+import { authSessionService } from '../src/services/auth-session.service';
 
 jest.mock('../src/db/pool', () => {
   return {
@@ -10,7 +11,7 @@ jest.mock('../src/db/pool', () => {
       }),
       end: jest.fn(async () => {})
     },
-    query: jest.fn(async () => ({ rows: [{ '?column?': 1 }], rowCount: 1 })),
+    query: jest.fn(async () => ({ rows: [{ count: '0', '?column?': 1 }], rowCount: 1 })),
     transaction: jest.fn(async (cb: any) => cb({ query: jest.fn() })),
     closePool: jest.fn(async () => {})
   };
@@ -18,16 +19,53 @@ jest.mock('../src/db/pool', () => {
 
 const TEST_PORT = 3099;
 const BASE_URL = `http://127.0.0.1:${TEST_PORT}`;
+const TEST_TOKEN = 'e2e_test_session_token';
 
 describe('KSeF Outbox Pattern — End-to-End REST API Integration Tests', () => {
   beforeAll(async () => {
     bookedFileValidator.resetRegistry();
+    jest.spyOn(authSessionService, 'validateSession').mockImplementation(async (token: string) => {
+      if (token !== TEST_TOKEN) return null;
+      return {
+        id: 'sess-e2e',
+        userId: 'user-e2e',
+        sessionToken: TEST_TOKEN,
+        expiresAt: new Date(Date.now() + 3600_000),
+        createdAt: new Date(),
+        user: {
+          id: 'user-e2e',
+          email: 'admin@biuroadmin.online',
+          name: 'Admin E2E',
+          role: 'ADMIN',
+          provider: 'google',
+          createdAt: new Date(),
+          updatedAt: new Date(),
+          lastLoginAt: new Date()
+        }
+      } as any;
+    });
     await startServer(TEST_PORT);
   });
 
   afterAll(async () => {
+    jest.restoreAllMocks();
     await stopServer();
     await idempotencyService.close();
+  });
+
+  test('Krok 0: Endpointy biznesowe i /api/auth/login bez tokena odrzucają żądanie (401)', async () => {
+    const res1 = await fetch(`${BASE_URL}/api/edoreczenia/messages`, { headers: { Connection: 'close' } });
+    expect(res1.status).toBe(401);
+
+    const res2 = await fetch(`${BASE_URL}/api/invoices`, { headers: { Connection: 'close' } });
+    expect(res2.status).toBe(401);
+
+    const res3 = await fetch(`${BASE_URL}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Connection: 'close' },
+      body: JSON.stringify({ email: 'fake@evil.pl', role: 'ADMIN' })
+    });
+    expect(res3.status).toBe(401);
   });
 
   test('Krok 1: GET /health zwraca HTTP 200 oraz status UP', async () => {
@@ -40,6 +78,16 @@ describe('KSeF Outbox Pattern — End-to-End REST API Integration Tests', () => 
     expect(data.status).toBe('UP');
     expect(data.timestamp).toBeDefined();
     expect(data.relay).toBeDefined();
+  });
+
+  test('Krok 1b: GET /api/invoices z aktywną sesją zwraca listę faktur (HTTP 200)', async () => {
+    const res = await fetch(`${BASE_URL}/api/invoices`, {
+      headers: { 'Authorization': `Bearer ${TEST_TOKEN}`, 'Connection': 'close' }
+    });
+    expect(res.status).toBe(200);
+    const data = await res.json() as any;
+    expect(data.success).toBe(true);
+    expect(Array.isArray(data.invoices)).toBe(true);
   });
 
   test('Krok 2: POST /api/invoices/validate z unikalnym XML zwraca HTTP 200 i isValid: true', async () => {
@@ -60,6 +108,7 @@ describe('KSeF Outbox Pattern — End-to-End REST API Integration Tests', () => 
       method: 'POST',
       headers: { 
         'Content-Type': 'application/json',
+        'Authorization': `Bearer ${TEST_TOKEN}`,
         'Connection': 'close'
       },
       body: JSON.stringify(payload)
@@ -93,6 +142,7 @@ describe('KSeF Outbox Pattern — End-to-End REST API Integration Tests', () => 
       method: 'POST',
       headers: { 
         'Content-Type': 'application/json',
+        'Authorization': `Bearer ${TEST_TOKEN}`,
         'Connection': 'close'
       },
       body: JSON.stringify(payload)
@@ -106,6 +156,7 @@ describe('KSeF Outbox Pattern — End-to-End REST API Integration Tests', () => 
       method: 'POST',
       headers: { 
         'Content-Type': 'application/json',
+        'Authorization': `Bearer ${TEST_TOKEN}`,
         'Connection': 'close'
       },
       body: JSON.stringify(payload)

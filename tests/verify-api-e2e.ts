@@ -11,10 +11,12 @@
 import { startServer, stopServer } from '../src/server';
 import { bookedFileValidator } from '../src/services/booked-file-validator.service';
 import { idempotencyService } from '../src/services/idempotency.service';
+import { authSessionService } from '../src/services/auth-session.service';
 import { pool, closePool } from '../src/db/pool';
 
 const TEST_PORT = 3099;
 const BASE_URL = `http://127.0.0.1:${TEST_PORT}`;
+const TEST_TOKEN = 'verify_e2e_admin_token';
 
 async function runApiE2eVerification() {
   console.log('╔══════════════════════════════════════════════════════════════╗');
@@ -51,6 +53,17 @@ async function runApiE2eVerification() {
     }) as any;
 
     bookedFileValidator.resetRegistry();
+    authSessionService.validateSession = (async (token: string) => {
+      if (token !== TEST_TOKEN) return null;
+      return {
+        id: 'sess-verify',
+        userId: 'user-verify',
+        sessionToken: TEST_TOKEN,
+        expiresAt: new Date(Date.now() + 3600_000),
+        createdAt: new Date(),
+        user: { id: 'user-verify', email: 'admin@biuroadmin.online', name: 'Verify Admin', role: 'ADMIN', provider: 'google', createdAt: new Date(), updatedAt: new Date(), lastLoginAt: new Date() }
+      } as any;
+    }) as any;
 
     console.log(`--- Uruchamianie serwera testowego na porcie ${TEST_PORT} ---`);
     await startServer(TEST_PORT);
@@ -97,7 +110,7 @@ async function runApiE2eVerification() {
 
     const validateRes1 = await fetch(`${BASE_URL}/api/invoices/validate`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${TEST_TOKEN}` },
       body: JSON.stringify(validatePayload)
     });
 
@@ -115,7 +128,7 @@ async function runApiE2eVerification() {
     console.log('--- Test 3: Blokada ponownego wgrania identycznego pliku (Anty-Duplikat) ---');
     const validateRes2 = await fetch(`${BASE_URL}/api/invoices/validate`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${TEST_TOKEN}` },
       body: JSON.stringify(validatePayload)
     });
 

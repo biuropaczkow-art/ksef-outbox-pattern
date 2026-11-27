@@ -7,6 +7,7 @@ import {
 } from '../src/services/edoreczenia.service';
 import { startServer, stopServer } from '../src/server';
 import { idempotencyService } from '../src/services/idempotency.service';
+import { authSessionService } from '../src/services/auth-session.service';
 
 jest.mock('../src/db/pool', () => {
   return {
@@ -429,13 +430,61 @@ describe('e-Doręczenia (ADE) Microservice Engine & REST API Tests', () => {
   });
 
   describe('6. Integracja REST API serwera (src/server.ts)', () => {
+    const ADMIN_TOKEN = 'test_ade_admin_session_token';
+    const CLIENT_TOKEN = 'test_ade_client_session_token';
+    const authHeaders = {
+      'Content-Type': 'application/json',
+      'Authorization': `Bearer ${ADMIN_TOKEN}`,
+      'Connection': 'close'
+    };
+    const getHeaders = {
+      'Authorization': `Bearer ${ADMIN_TOKEN}`,
+      'Connection': 'close'
+    };
+
     beforeAll(async () => {
+      jest.spyOn(authSessionService, 'validateSession').mockImplementation(async (token: string) => {
+        if (token === ADMIN_TOKEN) {
+          return {
+            id: 'sess-ade-admin',
+            userId: 'user-ade-admin',
+            sessionToken: ADMIN_TOKEN,
+            expiresAt: new Date(Date.now() + 3600_000),
+            createdAt: new Date(),
+            user: { id: 'user-ade-admin', email: 'admin@biuroadmin.online', name: 'Jarosław Konik', role: 'ADMIN', provider: 'google', createdAt: new Date(), updatedAt: new Date(), lastLoginAt: new Date() }
+          } as any;
+        }
+        if (token === CLIENT_TOKEN) {
+          return {
+            id: 'sess-ade-client',
+            userId: 'user-ade-client',
+            sessionToken: CLIENT_TOKEN,
+            expiresAt: new Date(Date.now() + 3600_000),
+            createdAt: new Date(),
+            user: { id: 'user-ade-client', email: 'klient@firma.pl', name: 'Klient', role: 'CLIENT', provider: 'google', createdAt: new Date(), updatedAt: new Date(), lastLoginAt: new Date() }
+          } as any;
+        }
+        return null;
+      });
       await startServer(TEST_PORT);
     });
 
     afterAll(async () => {
+      jest.restoreAllMocks();
       await stopServer();
       await idempotencyService.close();
+    });
+
+    test('GET /api/edoreczenia/messages bez sesji zwraca 401, a CLIENT nie może podpisać UPD (403)', async () => {
+      const unauthRes = await fetch(`${BASE_URL}/api/edoreczenia/messages`, { headers: { Connection: 'close' } });
+      expect(unauthRes.status).toBe(401);
+
+      const clientUpdRes = await fetch(`${BASE_URL}/api/edoreczenia/messages/ANY-ID/confirm-upd`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${CLIENT_TOKEN}`, Connection: 'close' },
+        body: JSON.stringify({ signedBy: 'Klient' })
+      });
+      expect(clientUpdRes.status).toBe(403);
     });
 
     test('POST /api/edoreczenia/incoming — poprawna rejestracja nowego awizo (HTTP 201)', async () => {
@@ -451,7 +500,7 @@ describe('e-Doręczenia (ADE) Microservice Engine & REST API Tests', () => {
 
       const res = await fetch(`${BASE_URL}/api/edoreczenia/incoming`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Connection': 'close' },
+        headers: authHeaders,
         body: JSON.stringify(payload)
       });
 
@@ -475,7 +524,7 @@ describe('e-Doręczenia (ADE) Microservice Engine & REST API Tests', () => {
 
       const res1 = await fetch(`${BASE_URL}/api/edoreczenia/incoming`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Connection': 'close' },
+        headers: authHeaders,
         body: JSON.stringify(payload)
       });
       expect(res1.status).toBe(201);
@@ -483,7 +532,7 @@ describe('e-Doręczenia (ADE) Microservice Engine & REST API Tests', () => {
       // Próba ponownego wysłania tego samego awizo
       const res2 = await fetch(`${BASE_URL}/api/edoreczenia/incoming`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Connection': 'close' },
+        headers: authHeaders,
         body: JSON.stringify(payload)
       });
       expect(res2.status).toBe(409);
@@ -496,7 +545,7 @@ describe('e-Doręczenia (ADE) Microservice Engine & REST API Tests', () => {
     test('POST /api/edoreczenia/incoming — walidacja brakujących pól (HTTP 400)', async () => {
       const res = await fetch(`${BASE_URL}/api/edoreczenia/incoming`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Connection': 'close' },
+        headers: authHeaders,
         body: JSON.stringify({ messageId: 'ONLY-ID' })
       });
 
@@ -509,7 +558,7 @@ describe('e-Doręczenia (ADE) Microservice Engine & REST API Tests', () => {
     test('GET /api/edoreczenia — lista zarejestrowanych pism ADE z wyliczonymi terminami (HTTP 200)', async () => {
       await fetch(`${BASE_URL}/api/edoreczenia/incoming`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Connection': 'close' },
+        headers: authHeaders,
         body: JSON.stringify({
           messageId: 'REST-LIST-001',
           sender: 'US Nysa',
@@ -520,7 +569,7 @@ describe('e-Doręczenia (ADE) Microservice Engine & REST API Tests', () => {
       });
 
       const res = await fetch(`${BASE_URL}/api/edoreczenia`, {
-        headers: { 'Connection': 'close' }
+        headers: getHeaders
       });
 
       expect(res.status).toBe(200);
@@ -535,7 +584,7 @@ describe('e-Doręczenia (ADE) Microservice Engine & REST API Tests', () => {
       // Rejestracja awizo
       const regRes = await fetch(`${BASE_URL}/api/edoreczenia/incoming`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Connection': 'close' },
+        headers: authHeaders,
         body: JSON.stringify({
           messageId: 'REST-SIGN-001',
           sender: 'US Opole',
@@ -551,7 +600,7 @@ describe('e-Doręczenia (ADE) Microservice Engine & REST API Tests', () => {
       // Manualne odebranie i wygenerowanie UPD
       const updRes = await fetch(`${BASE_URL}/api/edoreczenia/${messageId}/upd`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Connection': 'close' },
+        headers: authHeaders,
         body: JSON.stringify({
           signedBy: 'Jarosław Konik',
           signedAt: '2026-11-19T10:00:00.000Z'
@@ -570,7 +619,7 @@ describe('e-Doręczenia (ADE) Microservice Engine & REST API Tests', () => {
     test('POST /api/edoreczenia/:id/upd — brak signedBy zwraca HTTP 400', async () => {
       await fetch(`${BASE_URL}/api/edoreczenia/incoming`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Connection': 'close' },
+        headers: authHeaders,
         body: JSON.stringify({
           messageId: 'REST-SIGN-NO-SIGNER',
           sender: 'US',
@@ -582,7 +631,7 @@ describe('e-Doręczenia (ADE) Microservice Engine & REST API Tests', () => {
 
       const res = await fetch(`${BASE_URL}/api/edoreczenia/REST-SIGN-NO-SIGNER/upd`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Connection': 'close' },
+        headers: authHeaders,
         body: JSON.stringify({})
       });
 
@@ -594,7 +643,7 @@ describe('e-Doręczenia (ADE) Microservice Engine & REST API Tests', () => {
     test('POST /api/edoreczenia/:id/upd — próba powtórnego podpisania zwraca HTTP 409', async () => {
       await fetch(`${BASE_URL}/api/edoreczenia/incoming`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Connection': 'close' },
+        headers: authHeaders,
         body: JSON.stringify({
           messageId: 'REST-SIGN-DOUBLE',
           sender: 'US',
@@ -606,14 +655,14 @@ describe('e-Doręczenia (ADE) Microservice Engine & REST API Tests', () => {
 
       const firstUpd = await fetch(`${BASE_URL}/api/edoreczenia/REST-SIGN-DOUBLE/upd`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Connection': 'close' },
+        headers: authHeaders,
         body: JSON.stringify({ signedBy: 'Jarosław Konik' })
       });
       expect(firstUpd.status).toBe(200);
 
       const secondUpd = await fetch(`${BASE_URL}/api/edoreczenia/REST-SIGN-DOUBLE/upd`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Connection': 'close' },
+        headers: authHeaders,
         body: JSON.stringify({ signedBy: 'Inny Pracownik' })
       });
 
@@ -624,7 +673,7 @@ describe('e-Doręczenia (ADE) Microservice Engine & REST API Tests', () => {
 
     test('GET /api/edoreczenia/deadlines — endpoint alertów o terminach (HTTP 200)', async () => {
       const res = await fetch(`${BASE_URL}/api/edoreczenia/deadlines`, {
-        headers: { 'Connection': 'close' }
+        headers: getHeaders
       });
 
       expect(res.status).toBe(200);
@@ -638,7 +687,7 @@ describe('e-Doręczenia (ADE) Microservice Engine & REST API Tests', () => {
     test('GET /api/edoreczenia/:id — pobranie szczegółów pojedynczego pisma (HTTP 200 i 404)', async () => {
       await fetch(`${BASE_URL}/api/edoreczenia/incoming`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Connection': 'close' },
+        headers: authHeaders,
         body: JSON.stringify({
           messageId: 'REST-GET-SINGLE',
           sender: 'Izba Administracji Skarbowej',
@@ -649,14 +698,14 @@ describe('e-Doręczenia (ADE) Microservice Engine & REST API Tests', () => {
       });
 
       const resOk = await fetch(`${BASE_URL}/api/edoreczenia/REST-GET-SINGLE`, {
-        headers: { 'Connection': 'close' }
+        headers: getHeaders
       });
       expect(resOk.status).toBe(200);
       const dataOk = await resOk.json() as any;
       expect(dataOk.message.messageId).toBe('REST-GET-SINGLE');
 
       const resNotFound = await fetch(`${BASE_URL}/api/edoreczenia/UNKNOWN-ID-XYZ`, {
-        headers: { 'Connection': 'close' }
+        headers: getHeaders
       });
       expect(resNotFound.status).toBe(404);
     });
@@ -665,7 +714,7 @@ describe('e-Doręczenia (ADE) Microservice Engine & REST API Tests', () => {
       // 1. POST /api/edoreczenia/messages/receive — rejestracja awizo z Urzędu Skarbowego
       const receiveRes = await fetch(`${BASE_URL}/api/edoreczenia/messages/receive`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Connection': 'close' },
+        headers: authHeaders,
         body: JSON.stringify({
           messageId: 'ADE-US-W08-TEST-001',
           sender: 'Urząd Skarbowy w Nysie (AE:PL-12345-67890-ABCDE)',
@@ -688,7 +737,7 @@ describe('e-Doręczenia (ADE) Microservice Engine & REST API Tests', () => {
 
       // 2. GET /api/edoreczenia/messages — odpytanie listy pism z terminami
       const listRes = await fetch(`${BASE_URL}/api/edoreczenia/messages`, {
-        headers: { 'Connection': 'close' }
+        headers: getHeaders
       });
       expect(listRes.status).toBe(200);
       const listData = await listRes.json() as any;
@@ -700,7 +749,7 @@ describe('e-Doręczenia (ADE) Microservice Engine & REST API Tests', () => {
       // 3. POST /api/edoreczenia/messages/:id/confirm-upd — potwierdzenie odbioru (UPD)
       const confirmRes = await fetch(`${BASE_URL}/api/edoreczenia/messages/ADE-US-W08-TEST-001/confirm-upd`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Connection': 'close' },
+        headers: authHeaders,
         body: JSON.stringify({
           signedBy: 'Jarosław Konik (Doradca Podatkowy)',
           signedAt: '2026-11-19T05:00:00.000Z',
@@ -719,7 +768,7 @@ describe('e-Doręczenia (ADE) Microservice Engine & REST API Tests', () => {
 
       // 4. GET /api/edoreczenia/messages/:id — pobranie potwierdzonego pisma
       const getRes = await fetch(`${BASE_URL}/api/edoreczenia/messages/ADE-US-W08-TEST-001`, {
-        headers: { 'Connection': 'close' }
+        headers: getHeaders
       });
       expect(getRes.status).toBe(200);
       const getData = await getRes.json() as any;
@@ -730,7 +779,7 @@ describe('e-Doręczenia (ADE) Microservice Engine & REST API Tests', () => {
       // 5. Próba ponownego potwierdzenia UPD musi zwrócić HTTP 409
       const doubleConfirmRes = await fetch(`${BASE_URL}/api/edoreczenia/messages/ADE-US-W08-TEST-001/confirm-upd`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Connection': 'close' },
+        headers: authHeaders,
         body: JSON.stringify({
           signedBy: 'Inny Pracownik'
         })
